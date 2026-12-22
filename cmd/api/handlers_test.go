@@ -1999,3 +1999,129 @@ func TestCreateCronJob_RequiresCallbackURL(t *testing.T) {
 		t.Fatalf("missing template callback_url: error should name the field, got %s", rec.Body.String())
 	}
 }
+
+func TestCreateJob_PersistsAPIKeyIDAndIsolatesIdempotencyAcrossKeys(t *testing.T) {
+	pool := testDBPool(t)
+	defer pool.Close()
+
+	redisClient := testRateLimitRedis(t)
+	jobRepo := repository.NewJobRepository(pool)
+	cronRepo := repository.NewCronJobRepository(pool)
+	handler := NewHandler(jobRepo, cronRepo, redisClient, slog.Default())
+	limiter := ratelimit.New(redisClient, 1000, time.Minute)
+	router := Server(slog.Default(), handler, nil, limiter, nil)
+
+	keyA := createTestAPIKey(t, pool)
+	keyB := createTestAPIKey(t, pool)
+
+	idempotencyKey := "api-key-iso-" + uuid.NewString()
+	var jobID uuid.UUID
+
+	t.Cleanup(func() {
+		if jobID != uuid.Nil {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM job_executions WHERE job_id = $1`, jobID)
+			_, _ = pool.Exec(context.Background(), `DELETE FROM jobs WHERE id = $1`, jobID)
+		}
+		for _, raw := range []string{keyA, keyB} {
+			sum := sha256.Sum256([]byte(raw))
+			_, _ = pool.Exec(context.Background(), `DELETE FROM api_keys WHERE hashed_key = $1`, hex.EncodeToString(sum[:]))
+		}
+	})
+
+	body := fmt.Sprintf(`{
+		"type": "replay",
+		"payload": {"job_id": "job_abc"},
+		"run_at": "2026-12-31T00:00:00Z",
+		"max_attempts": 4,
+		"idempotency_key": %q,
+		"callback_url": "https://example.com/internal/jobs/replay"
+	}`, idempotencyKey)
+
+	// Key A creates the job -> 201 Created.
+	reqA := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/jobs", strings.NewReader(body))
+	reqA.Header.Set("Authorization", "Bearer "+keyA)
+	reqA.Header.Set("Content-Type", "application/json")
+	recA := httptest.NewRecorder()
+	router.ServeHTTP(recA, reqA)
+
+	if recA.Code != http.StatusCreated {
+		t.Fatalf("key A create: want 201, got %d (%s)", recA.Code, recA.Body.String())
+	}
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.NewDecoder(recA.Body).Decode(&created); err != nil {
+		t.Fatalf("decode key A response: %v", err)
+	}
+	jobID = created.ID
+
+	// Verify api_key_id was persisted and matches Key A.
+	storedJob, err := jobRepo.GetByID(context.Background(), jobID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if storedJob.APIKeyID == nil {
+		t.Fatal("expected stored job to have non-nil APIKeyID")
+	}
+	sumA := sha256.Sum256([]byte(keyA))
+	apiKeyA, err := jobRepo.GetAPIKeyByHash(context.Background(), hex.EncodeToString(sumA[:]))
+	if err != nil {
+		t.Fatalf("GetAPIKeyByHash keyA: %v", err)
+	}
+	if *storedJob.APIKeyID != apiKeyA.ID {
+		t.Fatalf("stored APIKeyID = %s, want %s", *storedJob.APIKeyID, apiKeyA.ID)
+	}
+
+	// Key A idempotent replay -> 200 OK with same ID.
+	reqAReplay := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/jobs", strings.NewReader(body))
+	reqAReplay.Header.Set("Authorization", "Bearer "+keyA)
+	reqAReplay.Header.Set("Content-Type", "application/json")
+	recAReplay := httptest.NewRecorder()
+	router.ServeHTTP(recAReplay, reqAReplay)
+	if recAReplay.Code != http.StatusOK {
+		t.Fatalf("key A replay: want 200, got %d (%s)", recAReplay.Code, recAReplay.Body.String())
+	}
+
+	// Key B using the exact same idempotency_key + payload -> 409 Conflict (tenant isolation).
+	reqB := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/jobs", strings.NewReader(body))
+	reqB.Header.Set("Authorization", "Bearer "+keyB)
+	reqB.Header.Set("Content-Type", "application/json")
+	recB := httptest.NewRecorder()
+	router.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusConflict {
+		t.Fatalf("key B cross-tenant replay: want 409, got %d (%s)", recB.Code, recB.Body.String())
+	}
+}
+
+func TestCreateJob_AllowPrivateIPsStillBlocksBlockedHosts(t *testing.T) {
+	handler := NewHandler(nil, nil, nil, slog.Default()).WithAllowPrivateIPs(true)
+
+	// Even with AllowPrivateIPs=true, blockedHosts (localhost, metadata IP) must remain rejected.
+	for _, blocked := range []string{
+		"http://localhost:8081/internal/jobs/replay",
+		"http://169.254.169.254/latest/meta-data",
+	} {
+		body := fmt.Sprintf(`{
+			"type": "replay",
+			"payload": {"a": 1},
+			"run_at": "2026-12-31T00:00:00Z",
+			"max_attempts": 4,
+			"idempotency_key": "blocked-host-test",
+			"callback_url": %q
+		}`, blocked)
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/jobs", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.CreateJob(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("blocked URL %q: want 400, got %d (%s)", blocked, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Direct validator check: 127.0.0.1 is accepted when allowPrivateIPs=true, rejected when false.
+	if err := validateCallbackURL(context.Background(), "http://127.0.0.1:8081/internal/jobs/replay", true); err != nil {
+		t.Fatalf("expected 127.0.0.1 allowed when allowPrivateIPs=true, got %v", err)
+	}
+	if err := validateCallbackURL(context.Background(), "http://127.0.0.1:8081/internal/jobs/replay", false); err == nil {
+		t.Fatal("expected 127.0.0.1 rejected when allowPrivateIPs=false")
+	}
+}

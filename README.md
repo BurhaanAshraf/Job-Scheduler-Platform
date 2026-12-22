@@ -15,6 +15,7 @@ A durable background-job platform. Submit work over HTTP and the platform runs i
 - [Usage](#usage)
   - [A. Single (one-off) jobs](#a-single-one-off-jobs)
   - [B. Cron (recurring) jobs](#b-cron-recurring-jobs)
+  - [C. Outbound HMAC webhook signing](#c-outbound-hmac-webhook-signing)
 - [Configuration](#configuration)
 - [API reference](#api-reference)
 - [Testing and verification](#testing-and-verification)
@@ -40,7 +41,8 @@ This platform takes that work as a recorded job, holds it until its time, `POST`
 - Dead-letter queue (`GET /v1/dead-letters`) with explicit retry (`POST /v1/jobs/{id}/retry`).
 - Cancel pending work (`DELETE /v1/jobs/{id}`).
 - Per-API-key rate limiting (60 req/min, `429` + `Retry-After` header).
-- SSRF protection on `callback_url` (strict in production; relaxed in local Compose only for the demo sink).
+- Per-API-key outbound HMAC-SHA256 webhook signing (`X-Scheduler-Timestamp` + `X-Scheduler-Signature`) with AES-256-GCM encrypted secrets at rest, cron `api_key_id` propagation, and fail-closed/revoked-key enforcement.
+- SSRF protection on `callback_url` (unconditional `blockedHosts` enforcement; private IPs blocked by default and fail-closed when `JOB_SCHEDULER_ENV=production`).
 - Health checks (`GET /healthz`), Prometheus metrics (`GET /metrics`), structured logs.
 - Ops dashboard (`GET /dashboard`) and interactive docs (`GET /docs`).
 
@@ -105,6 +107,12 @@ curl -s localhost:4000/healthz
 ```bash
 docker compose --profile tools run --rm apikey --client-name demo
 # API key: <your-key>   <- printed once, save it; only a hash is stored
+
+# Optional: also provision an AES-256-GCM encrypted webhook signing secret
+# (requires 64-hex JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY in .env)
+docker compose --profile tools run --rm apikey --client-name demo --with-signing-secret
+# API key: <your-key>
+# Signing secret: whsec_<64-hex>   <- printed once, save it for receiver HMAC verification
 ```
 
 Export it for the examples below:
@@ -135,7 +143,7 @@ docker compose down -v  # also discard all data and start fresh
 ## Usage
 
 > Auth: every `/v1/*` call needs `Authorization: Bearer $API_KEY`.
-> Local demo callbacks use `http://callback:8080/hook` (the in-network Compose sink). This works locally because `docker-compose.yml` sets `JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true` for `api` and `worker`. In production that flag is omitted and only public URLs are accepted.
+> Local demo callbacks use `http://callback:8080/hook` (the in-network Compose sink). This works locally because `docker-compose.yml` sets `JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true` for `api` and `worker`. Even with `JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true`, `validator.blockedHosts` (`localhost`, `localhost.localdomain`, `host.docker.internal`, `host.containers.internal`, `169.254.169.254`, `metadata`, `metadata.google.internal`, `metadata.azure.com`) is enforced unconditionally. In production `JOB_SCHEDULER_ALLOW_PRIVATE_IPS` is omitted, and setting both `JOB_SCHEDULER_ENV=production` (or `prod`) and `JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true` fails closed at startup.
 
 ### A. Single (one-off) jobs
 
@@ -282,6 +290,17 @@ Bad expressions (`not-a-cron`), missing `job_template`, or a template without `c
 
 **When to use which:** single jobs for "do this once" (emails, webhooks, delayed reminders); cron jobs for "do this on a timetable" (nightly reports, polling, heartbeats). Both deliver to the same `callback_url` mechanism and share retries, dead letters, and dashboard visibility.
 
+### C. Outbound HMAC webhook signing
+
+Migration `000007` adds `api_keys.encrypted_signing_secret` (`BYTEA`) plus nullable `api_key_id` foreign keys on `jobs` and `cron_jobs`:
+
+- **Provisioning:** Generate a 32-byte encryption key (`openssl rand -hex 32`), set `JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY`, and run `cmd/apikey --client-name <name> --with-signing-secret`. The secret (`whsec_<64-hex>`) is encrypted at rest with AES-256-GCM and printed once. Legacy keys created without `--with-signing-secret` continue working without an encryption key and deliver unsigned.
+- **Ownership & cron propagation:** `POST /v1/jobs` and `POST /v1/cron-jobs` persist the authenticated `api_key_id` (enforcing `409` on cross-key `idempotency_key` reuse). When a cron schedule fires, `CreateDueInstance` propagates `cron_jobs.api_key_id` onto each spawned `jobs` row so recurring callbacks are signed with the same owning key.
+- **Outbound headers:** When the owning key has an encrypted signing secret, the worker decrypts it, zeroes the plaintext buffer after signing, and sends a fresh per-attempt signature over the exact wire request body:
+  - `X-Scheduler-Timestamp`: ASCII base-10 Unix epoch seconds
+  - `X-Scheduler-Signature`: `sha256=hex(HMAC-SHA256(secret, ts + "." + raw_body))`
+- **Fail-closed & revoked-key behavior:** If the owning API key has been revoked (`revoked_at IS NOT NULL`), the worker never decrypts the secret or sends an HTTP callback — it fails permanently and immediately dead-letters the job without retries. If a key has an encrypted signing secret and `JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY` is missing or decryption fails, the worker fails closed (delivery error) and never downgrades to an unsigned callback.
+
 ## Configuration
 
 Copy `.env.example` to `.env`. Compose reads `.env` to build DSNs; Go services read the same names via `internal/config` (see `.env.example` comments).
@@ -297,7 +316,9 @@ Copy `.env.example` to `.env`. Compose reads `.env` to build DSNs; Go services r
 | `DB_MAX_CONNS` | all Go services | `10` | Per-service DB pool size |
 | `SCHEDULER_POLL_INTERVAL` | `scheduler` (+ others accept it) | `500ms` | Dispatch tick; lower = faster, chattier |
 | `SCHEDULER_INSTANCE_ID` | `scheduler` | empty → `hostname-uuid` | Leader-election identity; leave empty when scaling |
-| `JOB_SCHEDULER_ALLOW_PRIVATE_IPS` | `api`, `worker` | `"true"` in `docker-compose.yml` only | Dev-only SSRF relaxation for `http://callback:8080/hook`; never set in production |
+| `JOB_SCHEDULER_ALLOW_PRIVATE_IPS` | `api`, `worker` | `"true"` in `docker-compose.yml` only | Local-only SSRF relaxation for private IPs (`http://callback:8080/hook`, `127.0.0.1`); `blockedHosts` remains enforced unconditionally, and startup fails closed if `JOB_SCHEDULER_ENV=production` |
+| `JOB_SCHEDULER_ENV` | all Go services | empty | Set to `production` (or `prod`) in prod so enabling `JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true` fails fast at startup |
+| `JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY` | `worker`, `apikey` (+ validated by `api`/`scheduler`) | empty | Optional 64-hex (32-byte) AES-256-GCM key for encrypting/decrypting per-API-key webhook signing secrets (`openssl rand -hex 32`) |
 | `SINK_FAIL_FIRST` | `callback` | `0` | Fail the first N `/hook` calls (retry demo) |
 | `PORT` | `callback` | `8080` | Demo sink listen port |
 
@@ -361,10 +382,10 @@ cmd/scheduler/      leader-elected dispatcher + cron spawner
 cmd/worker/         webhook delivery + retries + dead-lettering
 cmd/apikey/         one-shot key provisioning (Dockerfile.apikey, profile tools)
 cmd/callback/       demo sink: POST /hook, GET /hits, GET /reset, GET /
-internal/           config, api middleware/auth/ratelimit, db, webhook,
-                    health, logging, metrics, ratelimit, repository,
-                    retry, scheduler, stream, validator, jobrunner
-migrations/         numbered SQL up/down schema changes
+internal/           api, apikey, config, crypto, db, executor, health,
+                    logger, metrics, ratelimit, redisclient, repository,
+                    retry, scheduler, stream, validator, worker
+migrations/         7 numbered SQL up/down schema changes (000001..000007)
 tools/e2e/          20 endpoint checks against a live stack
 tools/stress/       concurrent mixed-endpoint stress runner
 tools/loadtest/     sustained throughput/latency soak
@@ -391,8 +412,9 @@ docker compose up --scale worker=2
 docker compose exec -T postgres psql -U burhaan -d job_scheduler
 docker compose exec -T redis redis-cli
 
-# Provision keys (prints raw key once)
+# Provision keys (prints raw key once; add --with-signing-secret for HMAC signing)
 docker compose --profile tools run --rm apikey --client-name demo
+docker compose --profile tools run --rm apikey --client-name demo --with-signing-secret
 
 # Inspect deliveries
 curl -s localhost:8080/hits
@@ -440,7 +462,7 @@ Public hosting helper: `DOMAIN=jobs.example.com docker compose --profile public 
 
 ### Verifying data directly
 
-Jobs and keys are global (no per-key isolation). `GET /v1/jobs` returns oldest-first with default `limit=20` — use `?limit=100` to see recent work; the dashboard sorts newest-first client-side.
+Read endpoints (`GET /v1/jobs`, `GET /v1/dead-letters`) and `/metrics` are global across valid API keys, while `jobs.api_key_id` and `cron_jobs.api_key_id` track ownership for idempotency conflict checks, revocation enforcement, and per-key webhook signing. `GET /v1/jobs` returns oldest-first with default `limit=20` — use `?limit=100` to see recent work; the dashboard sorts newest-first client-side.
 
 ```bash
 # Key is valid?

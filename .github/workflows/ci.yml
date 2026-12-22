@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.27.1"
+  GO_VERSION: "1.27.5"
   POSTGRES_PASSWORD: ci-password
   JOB_SCHEDULER_DB_DSN: postgres://burhaan:ci-password@localhost:5432/job_scheduler?sslmode=disable
   REDIS_ADDR: localhost:6379
@@ -41,12 +41,17 @@ jobs:
   secret-scan:
     name: secret scan (gitleaks)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: gitleaks
         uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           args: detect --source=. --verbose --redact
 

@@ -3,6 +3,7 @@ package apikey
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -55,5 +56,29 @@ func TestGenerate_RawKeyAuthenticatesThroughMiddleware(t *testing.T) {
 	}
 	if rawKey == hashedKey {
 		t.Fatal("raw key must differ from stored hash (hash-only storage)")
+	}
+}
+
+func TestGenerateSigningSecret(t *testing.T) {
+	s1, err := GenerateSigningSecret()
+	if err != nil {
+		t.Fatalf("GenerateSigningSecret: %v", err)
+	}
+	s2, err := GenerateSigningSecret()
+	if err != nil {
+		t.Fatalf("GenerateSigningSecret second: %v", err)
+	}
+
+	if !strings.HasPrefix(s1, signingSecretPrefix) {
+		t.Fatalf("secret missing prefix %q: %q", signingSecretPrefix, s1)
+	}
+	if len(s1) != len(signingSecretPrefix)+64 {
+		t.Fatalf("secret length = %d, want %d", len(s1), len(signingSecretPrefix)+64)
+	}
+	if _, err := hex.DecodeString(strings.TrimPrefix(s1, signingSecretPrefix)); err != nil {
+		t.Fatalf("secret suffix is not valid hex: %v", err)
+	}
+	if s1 == s2 {
+		t.Fatal("expected distinct signing secrets")
 	}
 }

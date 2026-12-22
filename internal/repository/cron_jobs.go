@@ -22,6 +22,7 @@ type CreateCronJobInput struct {
 	JobTemplate    json.RawMessage
 	NextRunAt      time.Time
 	Enabled        bool
+	APIKeyID       *uuid.UUID
 }
 type CronInstance struct {
 	ID              uuid.UUID
@@ -32,6 +33,7 @@ type CronInstance struct {
 	IdempotencyKey  string
 	CallbackURL     *string
 	QueueGeneration int64
+	APIKeyID        *uuid.UUID
 }
 
 type CronJob struct {
@@ -41,6 +43,7 @@ type CronJob struct {
 	NextRunAt      time.Time
 	Enabled        bool
 	CreatedAt      time.Time
+	APIKeyID       *uuid.UUID
 }
 
 func NewCronJobRepository(pool *pgxpool.Pool) *CronJobRepository {
@@ -59,16 +62,18 @@ func (r *CronJobRepository) Create(ctx context.Context, input CreateCronJobInput
 			job_template,
 			next_run_at,
 			enabled,
-			created_at
+			created_at,
+			api_key_id
 		)
-		VALUES ($1, $2, $3, $4, $5)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING
 			id,
 			cron_expression,
 			job_template,
 			next_run_at,
 			enabled,
-			created_at
+			created_at,
+			api_key_id
 	`
 
 	createdAt := time.Now().UTC()
@@ -81,6 +86,7 @@ func (r *CronJobRepository) Create(ctx context.Context, input CreateCronJobInput
 		input.NextRunAt,
 		input.Enabled,
 		createdAt,
+		input.APIKeyID,
 	).Scan(
 		&cronJob.ID,
 		&cronJob.CronExpression,
@@ -88,6 +94,7 @@ func (r *CronJobRepository) Create(ctx context.Context, input CreateCronJobInput
 		&cronJob.NextRunAt,
 		&cronJob.Enabled,
 		&cronJob.CreatedAt,
+		&cronJob.APIKeyID,
 	)
 	if err != nil {
 		return CronJob{}, fmt.Errorf("failed to create cron job: %w", err)
@@ -136,7 +143,8 @@ func (r *CronJobRepository) ListDue(
 			job_template,
 			next_run_at,
 			enabled,
-			created_at
+			created_at,
+			api_key_id
 		FROM cron_jobs
 		WHERE enabled = true
 		  AND next_run_at <= $1
@@ -161,6 +169,7 @@ func (r *CronJobRepository) ListDue(
 			&cronJob.NextRunAt,
 			&cronJob.Enabled,
 			&cronJob.CreatedAt,
+			&cronJob.APIKeyID,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan due cron job: %w", err)
 		}
@@ -201,7 +210,8 @@ func (r *CronJobRepository) CreateDueInstance(
 			job_template,
 			next_run_at,
 			enabled,
-			created_at
+			created_at,
+			api_key_id
 		FROM cron_jobs
 		WHERE id = $1
 		  AND enabled = true
@@ -217,6 +227,7 @@ func (r *CronJobRepository) CreateDueInstance(
 		&cronJob.NextRunAt,
 		&cronJob.Enabled,
 		&cronJob.CreatedAt,
+		&cronJob.APIKeyID,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -287,7 +298,8 @@ func (r *CronJobRepository) CreateDueInstance(
 			idempotency_key,
 			callback_url,
 			created_at,
-			updated_at
+			updated_at,
+			api_key_id
 		)
 		VALUES (
 			$1,
@@ -299,7 +311,8 @@ func (r *CronJobRepository) CreateDueInstance(
 			$7,
 			$8,
 			$9,
-			$9
+			$9,
+			$10
 		)
 		RETURNING
 			id,
@@ -309,7 +322,8 @@ func (r *CronJobRepository) CreateDueInstance(
 			max_attempts,
 			idempotency_key,
 			callback_url,
-			queue_generation
+			queue_generation,
+			api_key_id
 		`,
 		jobID,
 		template.Type,
@@ -320,6 +334,7 @@ func (r *CronJobRepository) CreateDueInstance(
 		idempotencyKey,
 		template.CallbackURL,
 		createdAt,
+		cronJob.APIKeyID,
 	).Scan(
 		&instance.ID,
 		&instance.Type,
@@ -329,6 +344,7 @@ func (r *CronJobRepository) CreateDueInstance(
 		&instance.IdempotencyKey,
 		&instance.CallbackURL,
 		&instance.QueueGeneration,
+		&instance.APIKeyID,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError

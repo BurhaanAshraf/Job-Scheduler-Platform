@@ -62,6 +62,7 @@ type CreateJobInput struct {
 	MaxAttempts    int
 	IdempotencyKey string
 	CallbackURL    *string
+	APIKeyID       *uuid.UUID
 }
 type Job struct {
 	ID              uuid.UUID       `json:"id"`
@@ -77,6 +78,7 @@ type Job struct {
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 	QueueGeneration int64           `json:"queue_generation"`
+	APIKeyID        *uuid.UUID      `json:"-"`
 }
 
 func NewJobRepository(pool *pgxpool.Pool) *JobRepository {
@@ -97,8 +99,8 @@ func (r *JobRepository) Create(ctx context.Context, input CreateJobInput) (uuid.
 
 	createdAt := now
 	updatedAt := now
-	query := `INSERT INTO jobs(id, type, payload, status, run_at, max_attempts, idempotency_key, callback_url, created_at, updated_at)
-	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	query := `INSERT INTO jobs(id, type, payload, status, run_at, max_attempts, idempotency_key, callback_url, created_at, updated_at, api_key_id)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	RETURNING id`
 	// scan returned columns
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -114,7 +116,7 @@ func (r *JobRepository) Create(ctx context.Context, input CreateJobInput) (uuid.
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// attempts is not an INSERT argument because PostgreSQL supplies its DEFAULT 0.
-	err = tx.QueryRow(ctx, query, id, input.Type, input.Payload, status, input.RunAt, input.MaxAttempts, input.IdempotencyKey, input.CallbackURL, createdAt, updatedAt).Scan(&jobID)
+	err = tx.QueryRow(ctx, query, id, input.Type, input.Payload, status, input.RunAt, input.MaxAttempts, input.IdempotencyKey, input.CallbackURL, createdAt, updatedAt, input.APIKeyID).Scan(&jobID)
 
 	// translate duplicate idempotency key
 	if err != nil {
@@ -186,7 +188,8 @@ func (r *JobRepository) GetByID(ctx context.Context, id uuid.UUID) (Job, error) 
     last_error,
     created_at,
     updated_at,
-    queue_generation
+    queue_generation,
+    api_key_id
 	FROM jobs
 	WHERE id = $1`
 
@@ -204,6 +207,7 @@ func (r *JobRepository) GetByID(ctx context.Context, id uuid.UUID) (Job, error) 
 		&job.CreatedAt,
 		&job.UpdatedAt,
 		&job.QueueGeneration,
+		&job.APIKeyID,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -267,7 +271,7 @@ func (r *JobRepository) list(ctx context.Context, status *string, limit, offset 
 	var query string
 	var args []any
 	if status != nil {
-		query = `SELECT id , type , payload , status , run_at , attempts , max_attempts , idempotency_key , callback_url , last_error , created_at , updated_at , queue_generation
+		query = `SELECT id , type , payload , status , run_at , attempts , max_attempts , idempotency_key , callback_url , last_error , created_at , updated_at , queue_generation , api_key_id
 	FROM jobs
 	WHERE status = $1
 	ORDER BY created_at ASC, id ASC
@@ -275,7 +279,7 @@ func (r *JobRepository) list(ctx context.Context, status *string, limit, offset 
 	OFFSET $3`
 		args = []any{*status, limit, offset}
 	} else {
-		query = `SELECT id , type , payload , status , run_at , attempts , max_attempts , idempotency_key , callback_url , last_error , created_at , updated_at , queue_generation
+		query = `SELECT id , type , payload , status , run_at , attempts , max_attempts , idempotency_key , callback_url , last_error , created_at , updated_at , queue_generation , api_key_id
 	FROM jobs
 	ORDER BY created_at ASC, id ASC
 	LIMIT $1
@@ -295,7 +299,7 @@ func (r *JobRepository) list(ctx context.Context, status *string, limit, offset 
 	for rows.Next() {
 		var job Job
 
-		err := rows.Scan(&job.ID, &job.Type, &job.Payload, &job.Status, &job.RunAt, &job.Attempts, &job.MaxAttempts, &job.IdempotencyKey, &job.CallbackURL, &job.LastError, &job.CreatedAt, &job.UpdatedAt, &job.QueueGeneration)
+		err := rows.Scan(&job.ID, &job.Type, &job.Payload, &job.Status, &job.RunAt, &job.Attempts, &job.MaxAttempts, &job.IdempotencyKey, &job.CallbackURL, &job.LastError, &job.CreatedAt, &job.UpdatedAt, &job.QueueGeneration, &job.APIKeyID)
 		if err != nil {
 			return []Job{}, fmt.Errorf("failed to scan job: %w", err)
 		}
@@ -318,7 +322,7 @@ func (r *JobRepository) GetByIdempotencyKey(ctx context.Context, key string) (Jo
 	defer cancel()
 
 	query := `
-	SELECT id , type , payload , status , run_at , attempts , max_attempts, idempotency_key , callback_url, last_error , created_at , updated_at , queue_generation FROM jobs WHERE idempotency_key = $1`
+	SELECT id , type , payload , status , run_at , attempts , max_attempts, idempotency_key , callback_url, last_error , created_at , updated_at , queue_generation , api_key_id FROM jobs WHERE idempotency_key = $1`
 
 	err := r.pool.QueryRow(ctx, query, key).Scan(
 		&job.ID,
@@ -334,6 +338,7 @@ func (r *JobRepository) GetByIdempotencyKey(ctx context.Context, key string) (Jo
 		&job.CreatedAt,
 		&job.UpdatedAt,
 		&job.QueueGeneration,
+		&job.APIKeyID,
 	)
 
 	if err != nil {

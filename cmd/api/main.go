@@ -79,7 +79,8 @@ func run() int {
 	jobRepo := repository.NewJobRepository(pool)
 	cronRepo := repository.NewCronJobRepository(pool)
 
-	handler := NewHandler(jobRepo, cronRepo, redisClient, log)
+	handler := NewHandler(jobRepo, cronRepo, redisClient, log).
+		WithAllowPrivateIPs(cfg.AllowPrivateIPs)
 
 	limiter := ratelimit.New(redisClient, 60, time.Minute)
 	ipLimiter := ratelimit.New(redisClient, 300, time.Minute)
