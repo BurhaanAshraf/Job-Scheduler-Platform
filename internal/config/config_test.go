@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -114,5 +115,73 @@ func TestLoad_RejectsBadOptionalEnv(t *testing.T) {
 	setEnv(t, "DB_MAX_CONNS", "0")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load with DB_MAX_CONNS=0: want error, got nil")
+	}
+}
+
+func TestLoad_SigningKeyEncryptionKey(t *testing.T) {
+	baseEnv(t)
+	validKey := strings.Repeat("a1", 32)
+	setEnv(t, "JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY", validKey)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with valid encryption key: %v", err)
+	}
+	if cfg.SigningKeyEncryptionKey != validKey {
+		t.Fatal("SigningKeyEncryptionKey not populated")
+	}
+
+	badKey := "not-a-valid-hex-key-secret-value"
+	setEnv(t, "JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY", badKey)
+	_, err = Load()
+	if err == nil {
+		t.Fatal("Load with invalid encryption key: want error, got nil")
+	}
+	if strings.Contains(err.Error(), badKey) {
+		t.Fatalf("error leaked raw encryption key: %v", err)
+	}
+}
+
+func TestLoad_AllowPrivateIPsAndProductionGuard(t *testing.T) {
+	baseEnv(t)
+	_ = os.Unsetenv("DB_MAX_CONNS")
+	_ = os.Unsetenv("JOB_SCHEDULER_ALLOW_PRIVATE_IPS")
+	_ = os.Unsetenv("JOB_SCHEDULER_ENV")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("default Load: %v", err)
+	}
+	if cfg.AllowPrivateIPs {
+		t.Fatal("AllowPrivateIPs should default to false")
+	}
+
+	setEnv(t, "JOB_SCHEDULER_ALLOW_PRIVATE_IPS", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("dev AllowPrivateIPs=true: %v", err)
+	}
+	if !cfg.AllowPrivateIPs {
+		t.Fatal("expected AllowPrivateIPs=true")
+	}
+
+	// Production fail-closed guard must fire even when DB_MAX_CONNS is unset.
+	setEnv(t, "JOB_SCHEDULER_ENV", "production")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Load to fail closed when JOB_SCHEDULER_ENV=production and JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true")
+	}
+
+	setEnv(t, "JOB_SCHEDULER_ALLOW_PRIVATE_IPS", "false")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("production with AllowPrivateIPs=false: %v", err)
+	}
+	if cfg.AllowPrivateIPs {
+		t.Fatal("expected AllowPrivateIPs=false in production")
+	}
+
+	setEnv(t, "JOB_SCHEDULER_ALLOW_PRIVATE_IPS", "not-a-bool")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid boolean JOB_SCHEDULER_ALLOW_PRIVATE_IPS to fail")
 	}
 }

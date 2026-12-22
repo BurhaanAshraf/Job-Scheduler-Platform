@@ -1,11 +1,13 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"testing"
 
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/apikey"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -60,4 +62,56 @@ func TestGetAPIKeyByHash(t *testing.T) {
 	}
 
 	_, _ = pool.Exec(ctx, `DELETE FROM api_keys WHERE id = $1`, id)
+}
+
+func TestAPIKeyRepository_GetAPIKeyByIDAndEncryptedSecret(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t)
+	apiKeyRepo := NewAPIKeyRepository(pool)
+
+	_, hashed, err := apikey.Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	encryptedSecret := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
+	keyID := uuid.New()
+
+	_, err = pool.Exec(
+		ctx,
+		`INSERT INTO api_keys (id, client_name, hashed_key, encrypted_signing_secret, created_at)
+		 VALUES ($1, $2, $3, $4, now())`,
+		keyID,
+		"signing-secret-test",
+		hashed,
+		encryptedSecret,
+	)
+	if err != nil {
+		t.Fatalf("insert api key: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM api_keys WHERE id = $1`, keyID)
+	})
+
+	byID, err := apiKeyRepo.GetAPIKeyByID(ctx, keyID)
+	if err != nil {
+		t.Fatalf("GetAPIKeyByID: %v", err)
+	}
+	if byID.ID != keyID || byID.ClientName != "signing-secret-test" {
+		t.Fatalf("unexpected key: %+v", byID)
+	}
+	if !bytes.Equal(byID.EncryptedSigningSecret, encryptedSecret) {
+		t.Fatalf("EncryptedSigningSecret = %x, want %x", byID.EncryptedSigningSecret, encryptedSecret)
+	}
+
+	byHash, err := apiKeyRepo.GetAPIKeyByHash(ctx, hashed)
+	if err != nil {
+		t.Fatalf("GetAPIKeyByHash: %v", err)
+	}
+	if !bytes.Equal(byHash.EncryptedSigningSecret, encryptedSecret) {
+		t.Fatalf("GetAPIKeyByHash EncryptedSigningSecret = %x, want %x", byHash.EncryptedSigningSecret, encryptedSecret)
+	}
+
+	if _, err := apiKeyRepo.GetAPIKeyByID(ctx, uuid.New()); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound for unknown ID, got %v", err)
+	}
 }

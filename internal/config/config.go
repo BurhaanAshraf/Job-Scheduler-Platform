@@ -5,27 +5,34 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/BurhaanAshraf/job-scheduler-platform/internal/crypto"
 )
 
 type Config struct {
-	DBDSN         string
-	RedisAddr     string
-	RedisPassword string
-	APIPort       string
-	LogLevel      string
-	DBMaxConns    int
-	PollInterval  time.Duration
+	DBDSN                   string
+	RedisAddr               string
+	RedisPassword           string
+	APIPort                 string
+	LogLevel                string
+	DBMaxConns              int
+	PollInterval            time.Duration
+	SigningKeyEncryptionKey string
+	AllowPrivateIPs         bool
+	Env                     string
 }
 
 func Load() (Config, error) {
-
 	cfg := Config{
-		DBDSN:         firstNonEmpty(os.Getenv("JOB_SCHEDULER_DB_DSN"), os.Getenv("DB_DSN")),
-		RedisAddr:     os.Getenv("REDIS_ADDR"),
-		RedisPassword: os.Getenv("REDIS_PASSWORD"),
-		APIPort:       os.Getenv("API_PORT"),
-		LogLevel:      os.Getenv("LOG_LEVEL"),
+		DBDSN:                   firstNonEmpty(os.Getenv("JOB_SCHEDULER_DB_DSN"), os.Getenv("DB_DSN")),
+		RedisAddr:               os.Getenv("REDIS_ADDR"),
+		RedisPassword:           os.Getenv("REDIS_PASSWORD"),
+		APIPort:                 os.Getenv("API_PORT"),
+		LogLevel:                os.Getenv("LOG_LEVEL"),
+		SigningKeyEncryptionKey: os.Getenv("JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY"),
+		Env:                     strings.ToLower(strings.TrimSpace(os.Getenv("JOB_SCHEDULER_ENV"))),
 	}
 
 	if cfg.DBDSN == "" {
@@ -67,13 +74,33 @@ func Load() (Config, error) {
 	maxConnsRaw := os.Getenv("DB_MAX_CONNS")
 	if maxConnsRaw == "" {
 		cfg.DBMaxConns = 10
-		return cfg, nil
+	} else {
+		maxConns, err := strconv.Atoi(maxConnsRaw)
+		if err != nil || maxConns <= 0 {
+			return Config{}, errors.New("DB_MAX_CONNS must be a positive integer")
+		}
+		cfg.DBMaxConns = maxConns
 	}
-	maxConns, err := strconv.Atoi(maxConnsRaw)
-	if err != nil || maxConns <= 0 {
-		return Config{}, errors.New("DB_MAX_CONNS must be a positive integer")
+
+	if cfg.SigningKeyEncryptionKey != "" {
+		if _, err := crypto.NewCipherFromHex(cfg.SigningKeyEncryptionKey); err != nil {
+			return Config{}, errors.New("invalid JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY: must be 64 hex characters (32 bytes)")
+		}
 	}
-	cfg.DBMaxConns = maxConns
+
+	allowPrivateRaw := strings.TrimSpace(os.Getenv("JOB_SCHEDULER_ALLOW_PRIVATE_IPS"))
+	if allowPrivateRaw != "" {
+		allowPrivate, err := strconv.ParseBool(allowPrivateRaw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid JOB_SCHEDULER_ALLOW_PRIVATE_IPS %q: must be a boolean", allowPrivateRaw)
+		}
+		cfg.AllowPrivateIPs = allowPrivate
+	}
+
+	if (cfg.Env == "production" || cfg.Env == "prod") && cfg.AllowPrivateIPs {
+		return Config{}, errors.New("JOB_SCHEDULER_ALLOW_PRIVATE_IPS cannot be enabled in production (JOB_SCHEDULER_ENV=production)")
+	}
+
 	return cfg, nil
 }
 
