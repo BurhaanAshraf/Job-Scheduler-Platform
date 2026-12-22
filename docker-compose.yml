@@ -122,6 +122,9 @@ services:
       # a private compose-network address) receive webhooks. Production task
       # definitions deliberately OMIT this, keeping the SSRF guard strict.
       JOB_SCHEDULER_ALLOW_PRIVATE_IPS: "true"
+      # Optional 64-hex (32-byte) AES-256-GCM key for decrypting per-API-key
+      # webhook signing secrets (created with apikey --with-signing-secret).
+      JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY: ${JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY:-}
     healthcheck:
       test: ["CMD", "/worker", "-healthcheck"]
       interval: 15s
@@ -153,6 +156,7 @@ services:
       API_PORT: 4000
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DB_MAX_CONNS: ${DB_MAX_CONNS:-10}
+      JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY: ${JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY:-}
     depends_on:
       postgres:
         condition: service_healthy
