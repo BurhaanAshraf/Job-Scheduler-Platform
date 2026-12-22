@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/config"
+	"github.com/BurhaanAshraf/job-scheduler-platform/internal/crypto"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/db"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/executor"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/logger"
@@ -72,16 +73,24 @@ func run() int {
 
 	jobRepo := repository.NewJobRepository(pool)
 	executionRepo := repository.NewJobExecutionRepository(pool)
+	apiKeyRepo := repository.NewAPIKeyRepository(pool)
 
-	// Allow private IPs for testing via environment variable
-	allowPrivateIPs := os.Getenv("JOB_SCHEDULER_ALLOW_PRIVATE_IPS") == "true"
+	var signingCipher *crypto.Cipher
+	if cfg.SigningKeyEncryptionKey != "" {
+		signingCipher, err = crypto.NewCipherFromHex(cfg.SigningKeyEncryptionKey)
+		if err != nil {
+			log.Error("failed to initialize webhook signing cipher", "error", err)
+			return 1
+		}
+	}
+
 	processor := worker.NewProcessor(
 		jobRepo,
 		executionRepo,
 		redisClient,
 		executor.NewHTTPExecutor(),
-		validator.Config{AllowPrivateIPs: allowPrivateIPs},
-	)
+		validator.Config{AllowPrivateIPs: cfg.AllowPrivateIPs},
+	).WithAPIKeyRepository(apiKeyRepo).WithSigningCipher(signingCipher)
 
 	hostname, _ := os.Hostname()
 	if hostname == "" {

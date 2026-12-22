@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -44,10 +43,11 @@ type CreateJobRequest struct {
 }
 
 type Handler struct {
-	jobRepo  *repository.JobRepository
-	cronRepo *repository.CronJobRepository
-	redis    *redis.Client
-	logger   *slog.Logger
+	jobRepo         *repository.JobRepository
+	cronRepo        *repository.CronJobRepository
+	redis           *redis.Client
+	logger          *slog.Logger
+	allowPrivateIPs bool
 }
 
 type CreateCronJobRequest struct {
@@ -73,6 +73,13 @@ func NewHandler(
 	}
 }
 
+// WithAllowPrivateIPs configures whether submit-time SSRF checks permit
+// private/loopback IP callback targets (local/dev only).
+func (h *Handler) WithAllowPrivateIPs(allow bool) *Handler {
+	h.allowPrivateIPs = allow
+	return h
+}
+
 func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	defer func() { _ = r.Body.Close() }()
@@ -83,8 +90,14 @@ func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := validateCreateJobRequest(r.Context(), req); err != nil {
+	if err := validateCreateJobRequest(r.Context(), req, h.allowPrivateIPs); err != nil {
 		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	apiKeyID, err := apiKeyIDFromContext(r.Context())
+	if err != nil {
+		api.WriteError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR", "invalid authentication context")
 		return
 	}
 
@@ -95,6 +108,7 @@ func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 		MaxAttempts:    req.MaxAttempts,
 		IdempotencyKey: req.IdempotencyKey,
 		CallbackURL:    req.CallbackURL,
+		APIKeyID:       apiKeyID,
 	}
 
 	jobID, err := h.jobRepo.Create(r.Context(), input)
@@ -196,6 +210,7 @@ func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 		// as {"a": 1}), so byte comparison would 409 true replays.
 		if job.Type != req.Type || !jsonPayloadEqual(job.Payload, req.Payload) ||
 			job.MaxAttempts != req.MaxAttempts ||
+			!uuidPtrEqual(job.APIKeyID, input.APIKeyID) ||
 			(job.CallbackURL == nil && req.CallbackURL != nil) ||
 			(job.CallbackURL != nil && req.CallbackURL == nil) ||
 			(job.CallbackURL != nil && req.CallbackURL != nil && *job.CallbackURL != *req.CallbackURL) {
@@ -409,7 +424,29 @@ func jsonPayloadEqual(a, b json.RawMessage) bool {
 	return reflect.DeepEqual(va, vb)
 }
 
-func validateCreateJobRequest(ctx context.Context, req CreateJobRequest) error {
+func apiKeyIDFromContext(ctx context.Context) (*uuid.UUID, error) {
+	raw, ok := api.ClientKeyIDFromContext(ctx)
+	if !ok || raw == "" {
+		return nil, nil
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse client key id: %w", err)
+	}
+	return &id, nil
+}
+
+func uuidPtrEqual(a, b *uuid.UUID) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func validateCreateJobRequest(ctx context.Context, req CreateJobRequest, allowPrivateIPs bool) error {
 	if strings.TrimSpace(req.Type) == "" {
 		return fmt.Errorf("type is required")
 	}
@@ -435,20 +472,14 @@ func validateCreateJobRequest(ctx context.Context, req CreateJobRequest) error {
 		return fmt.Errorf("callback_url is required")
 	}
 
-	if err := validateCallbackURL(ctx, *req.CallbackURL); err != nil {
+	if err := validateCallbackURL(ctx, *req.CallbackURL, allowPrivateIPs); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// allowPrivateCallbackIPs mirrors the worker's JOB_SCHEDULER_ALLOW_PRIVATE_IPS
-// flag so submit-time validation enforces exactly what delivery enforces.
-// Dev-only: set "true" in compose to reach the in-network demo sink.
-// Production task definitions omit it, keeping the guard strict.
-var allowPrivateCallbackIPs = os.Getenv("JOB_SCHEDULER_ALLOW_PRIVATE_IPS") == "true"
-
-func validateCallbackURL(ctx context.Context, raw string) error {
+func validateCallbackURL(ctx context.Context, raw string, allowPrivateIPs bool) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !u.IsAbs() || u.Host == "" {
 		return fmt.Errorf("callback_url must be a valid absolute URL")
@@ -461,7 +492,7 @@ func validateCallbackURL(ctx context.Context, raw string) error {
 	// JOB_SCHEDULER_ALLOW_PRIVATE_IPS=true (local compose demo sink) the
 	// DNS-aware validator below is authoritative so submit-time and
 	// delivery-time enforcement agree.
-	if !allowPrivateCallbackIPs && isPrivateHost(u.Hostname()) {
+	if !allowPrivateIPs && isPrivateHost(u.Hostname()) {
 		return fmt.Errorf("callback_url must not target internal hosts")
 	}
 	// Fail fast on DNS names that resolve to private/link-local addresses
@@ -474,7 +505,7 @@ func validateCallbackURL(ctx context.Context, raw string) error {
 	if _, err := validator.ValidateCallbackURL(
 		ctx,
 		raw,
-		validator.Config{AllowPrivateIPs: allowPrivateCallbackIPs},
+		validator.Config{AllowPrivateIPs: allowPrivateIPs},
 	); err != nil {
 		if errors.Is(err, validator.ErrPrivateAddress) ||
 			errors.Is(err, validator.ErrBlockedHost) {
@@ -741,8 +772,14 @@ func (h *Handler) CreateCronJob(w http.ResponseWriter, r *http.Request) {
 		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", "job_template.callback_url is required")
 		return
 	}
-	if err := validateCallbackURL(r.Context(), *tpl.CallbackURL); err != nil {
+	if err := validateCallbackURL(r.Context(), *tpl.CallbackURL, h.allowPrivateIPs); err != nil {
 		api.WriteError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	apiKeyID, err := apiKeyIDFromContext(r.Context())
+	if err != nil {
+		api.WriteError(w, http.StatusInternalServerError, "INTERNAL_SERVER_ERROR", "invalid authentication context")
 		return
 	}
 
@@ -766,6 +803,7 @@ func (h *Handler) CreateCronJob(w http.ResponseWriter, r *http.Request) {
 			JobTemplate:    req.JobTemplate,
 			NextRunAt:      nextRunAt,
 			Enabled:        true,
+			APIKeyID:       apiKeyID,
 		},
 	)
 	if err != nil {

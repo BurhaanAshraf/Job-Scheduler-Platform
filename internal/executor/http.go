@@ -33,6 +33,18 @@ func (e *HTTPExecutor) Execute(ctx context.Context, callbackURL string, payload 
 }
 
 func (e *HTTPExecutor) ExecuteJob(ctx context.Context, callbackURL string, payload []byte, jobID string, attempt int, validatorCfg validator.Config) (int, error) {
+	return e.ExecuteJobWithHeaders(ctx, callbackURL, payload, jobID, attempt, validatorCfg, nil)
+}
+
+func (e *HTTPExecutor) ExecuteJobWithHeaders(
+	ctx context.Context,
+	callbackURL string,
+	payload []byte,
+	jobID string,
+	attempt int,
+	validatorCfg validator.Config,
+	extraHeaders map[string]string,
+) (int, error) {
 	// Single validation: CreateValidatingTransport validates once and pins
 	// the resolved IPs in the dialer (DNS-rebinding protection). A separate
 	// pre-validation pass would resolve DNS twice and reopen the
@@ -86,6 +98,9 @@ func (e *HTTPExecutor) ExecuteJob(ctx context.Context, callbackURL string, paylo
 		req.Header.Set("Idempotency-Key", fmt.Sprintf("%s:%d", jobID, attempt))
 		req.Header.Set("X-Job-ID", jobID)
 		req.Header.Set("X-Job-Attempt", strconv.Itoa(attempt))
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := client.Do(req)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/BurhaanAshraf/job-scheduler-platform/internal/crypto"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/executor"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/metrics"
 	"github.com/BurhaanAshraf/job-scheduler-platform/internal/repository"
@@ -19,9 +20,12 @@ import (
 type Processor struct {
 	jobRepo       *repository.JobRepository
 	executionRepo *repository.JobExecutionRepository
+	apiKeyRepo    *repository.APIKeyRepository
+	signingCipher *crypto.Cipher
 	redis         *redis.Client
 	executor      *executor.HTTPExecutor
 	validatorCfg  validator.Config
+	now           func() time.Time
 }
 
 func NewProcessor(
@@ -37,7 +41,30 @@ func NewProcessor(
 		redis:         redisClient,
 		executor:      httpExecutor,
 		validatorCfg:  validatorCfg,
+		now:           time.Now,
 	}
+}
+
+// WithAPIKeyRepository wires the API key repository used for delivery-time
+// revocation checks and per-API-key webhook HMAC signing.
+func (p *Processor) WithAPIKeyRepository(repo *repository.APIKeyRepository) *Processor {
+	p.apiKeyRepo = repo
+	return p
+}
+
+// WithSigningCipher wires the AES-256-GCM cipher used to decrypt per-API-key
+// webhook signing secrets at delivery time.
+func (p *Processor) WithSigningCipher(cipher *crypto.Cipher) *Processor {
+	p.signingCipher = cipher
+	return p
+}
+
+// WithClock overrides the wall clock used for webhook signing timestamps.
+func (p *Processor) WithClock(fn func() time.Time) *Processor {
+	if fn != nil {
+		p.now = fn
+	}
+	return p
 }
 
 func (p *Processor) Process(ctx context.Context, message stream.Message) error {
@@ -143,14 +170,21 @@ func (p *Processor) Process(ctx context.Context, message stream.Message) error {
 		return fmt.Errorf("create execution for job %q: %w", message.JobID, err)
 	}
 
-	responseCode, executeErr := p.executor.ExecuteJob(
-		ctx,
-		*job.CallbackURL,
-		[]byte(message.Payload),
-		job.ID.String(),
-		attempt,
-		p.validatorCfg,
-	)
+	payloadBytes := []byte(message.Payload)
+	extraHeaders, permanentFailure, executeErr := p.prepareCallbackHeaders(ctx, job, payloadBytes)
+
+	var responseCode int
+	if executeErr == nil {
+		responseCode, executeErr = p.executor.ExecuteJobWithHeaders(
+			ctx,
+			*job.CallbackURL,
+			payloadBytes,
+			job.ID.String(),
+			attempt,
+			p.validatorCfg,
+			extraHeaders,
+		)
+	}
 
 	finishedAt := time.Now().UTC()
 
@@ -204,7 +238,7 @@ func (p *Processor) Process(ctx context.Context, message stream.Message) error {
 	if executeErr != nil {
 		lastError := executeErr.Error()
 
-		if attempt < job.MaxAttempts {
+		if !permanentFailure && attempt < job.MaxAttempts {
 			nextRunAt := retry.NextRunAt(time.Now().UTC(), attempt)
 			newGeneration := job.QueueGeneration + 1
 
@@ -282,6 +316,14 @@ func (p *Processor) Process(ctx context.Context, message stream.Message) error {
 			)
 		}
 
+		if permanentFailure {
+			return fmt.Errorf(
+				"execute job %q permanently failed: %w",
+				message.JobID,
+				executeErr,
+			)
+		}
+
 		return fmt.Errorf(
 			"execute job %q after max attempts: %w",
 			message.JobID,
@@ -319,6 +361,66 @@ func (p *Processor) Process(ctx context.Context, message stream.Message) error {
 	}
 
 	return nil
+}
+
+// prepareCallbackHeaders resolves the owning API key (if any), enforces
+// delivery-time revocation blocking, and computes per-API-key HMAC-SHA256
+// headers over exact wire payload bytes.
+//
+// Fail-closed invariants:
+//   - Revoked API key: never decrypts secret or sends callback; returns permanent=true.
+//   - Key with encrypted signing secret when cipher is missing or decryption fails:
+//     returns an error and never downgrades to an unsigned callback.
+//   - Legacy jobs (APIKeyID == nil) or keys without a signing secret: deliver unsigned.
+func (p *Processor) prepareCallbackHeaders(
+	ctx context.Context,
+	job repository.Job,
+	payload []byte,
+) (headers map[string]string, permanent bool, err error) {
+	if job.APIKeyID == nil {
+		return nil, false, nil
+	}
+
+	if p.apiKeyRepo == nil {
+		return nil, false, errors.New("webhook signing failed: API key repository is not configured")
+	}
+
+	apiKey, err := p.apiKeyRepo.GetAPIKeyByID(ctx, *job.APIKeyID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, true, fmt.Errorf("owning API key %s not found", job.APIKeyID)
+		}
+		return nil, false, fmt.Errorf("lookup owning API key %s: %w", job.APIKeyID, err)
+	}
+
+	if apiKey.RevokedAt != nil {
+		return nil, true, fmt.Errorf("owning API key %s has been revoked", apiKey.ID)
+	}
+
+	if len(apiKey.EncryptedSigningSecret) == 0 {
+		return nil, false, nil
+	}
+
+	if p.signingCipher == nil {
+		return nil, false, errors.New("webhook signing failed: JOB_SCHEDULER_SIGNING_KEY_ENCRYPTION_KEY is not configured")
+	}
+
+	secret, err := p.signingCipher.Decrypt(apiKey.EncryptedSigningSecret)
+	if err != nil {
+		return nil, false, fmt.Errorf("webhook signing failed: decrypt signing secret: %w", err)
+	}
+	defer clear(secret)
+
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	ts, sig := executor.SignWebhook(secret, nowFn().UTC().Unix(), payload)
+	return map[string]string{
+		executor.HeaderSchedulerTimestamp: ts,
+		executor.HeaderSchedulerSignature: sig,
+	}, false, nil
 }
 
 func acknowledgeOnce(ctx context.Context, client *redis.Client, messageID string) error {
